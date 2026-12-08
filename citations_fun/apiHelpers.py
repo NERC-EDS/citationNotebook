@@ -106,7 +106,7 @@ class RateLimiter:
             time.sleep(turn - now)
 
 
-def map_parallel(fn, items, workers=4, progress_every=500, label="items"):
+def map_parallel(fn, items, workers=4, progress_every=500, label="items", session_options=None):
     """Run ``fn(session, item)`` for each item in worker threads.
 
     Each thread has its own retrying session. An exception from one item is
@@ -119,6 +119,8 @@ def map_parallel(fn, items, workers=4, progress_every=500, label="items"):
         workers: Threads. Pace the requests inside `fn` with a `RateLimiter`.
         progress_every: Print progress after this many items.
         label: What the items are, for the progress lines.
+        session_options: Keyword arguments for `make_session`, such as a more
+            patient retry policy for an API that throttles hard.
 
     Returns:
         ``{item: (result, error)}``, with `error` None on success.
@@ -131,7 +133,7 @@ def map_parallel(fn, items, workers=4, progress_every=500, label="items"):
     def one(item):
         session = getattr(local, "session", None)
         if session is None:
-            session = local.session = make_session()
+            session = local.session = make_session(**(session_options or {}))
         try:
             result = (fn(session, item), None)
         except Exception as error:  # recorded per item; see the docstring

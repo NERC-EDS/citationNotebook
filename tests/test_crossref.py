@@ -83,6 +83,44 @@ def test_a_dataset_crossref_doesnt_know_has_no_links():
     assert cr.fetch_links(FakeSession(), "10.5285/unknown", NoWait()) == []
 
 
+def test_datasets_that_fail_are_tried_again_before_the_error_rate_is_checked(monkeypatch):
+    """Datasets throttled on the first pass get a second, slower try, so a burst of 429s doesn't refuse the stage."""
+    monkeypatch.delenv("CITATIONS_MAILTO", raising=False)
+    tries = Counter()
+
+    def flaky(session, doi, limiter, contact=None, unknown=None):
+        """Fail the first time for 3 datasets of 100 (3%, over the 2% limit), then answer."""
+        tries[doi] += 1
+        if doi.endswith(("-1", "-2", "-3")) and tries[doi] == 1:
+            raise RuntimeError("429 Client Error: Too Many Requests")
+        return [[f"https://doi.org/10.1/{doi[-2:]}", cr.SOURCE_ID, "is-referenced-by", doi]]
+
+    options = []
+    real_map = cr.map_parallel
+
+    def spy(*args, **kwargs):
+        """Record the session options each pass asks for."""
+        options.append((kwargs.get("workers"), kwargs.get("session_options")))
+        return real_map(*args, **kwargs)
+
+    monkeypatch.setattr(cr, "fetch_links", flaky)
+    monkeypatch.setattr(cr, "map_parallel", spy)
+    inventory = pd.DataFrame({"data_doi": [f"10.5285/d-{i}" for i in range(100)]})
+    links = cr.getCrossrefCitations(inventory)
+    assert len(links) == 100                                    # every dataset answered in the end
+    assert sorted(d for d, n in tries.items() if n == 2) == ["10.5285/d-1", "10.5285/d-2", "10.5285/d-3"]
+    assert options == [(1, cr.PATIENT_RETRIES), (1, cr.PATIENT_RETRIES)]   # first pass, then the second try
+
+
+def test_map_parallel_passes_session_options_to_each_session(monkeypatch):
+    """A stage can ask for a more patient retry policy for its threads' sessions."""
+    from citations_fun import apiHelpers
+    made = []
+    monkeypatch.setattr(apiHelpers, "make_session", lambda **kw: made.append(kw) or object())
+    apiHelpers.map_parallel(lambda session, item: item, [1, 2], workers=1, session_options={"total": 6})
+    assert made == [{"total": 6}]
+
+
 def test_results_have_every_source_stages_columns(tmp_path, monkeypatch):
     """The stage writes the columns every source writes, with the dataset's and the work's details."""
     def fake_info(df, workers=4):

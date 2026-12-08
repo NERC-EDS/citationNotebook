@@ -5,7 +5,10 @@ v4 pipeline has harvested since October 2026. On 6 December it gave about 300
 counted citations that DataCite, Scholexplorer and Overton didn't have.
 
 One request per dataset, following the endpoint's cursor, within Crossref's
-rate limit for list queries. Crossref states each link with the article as
+rate limit for list queries. The endpoint throttles hard, with many 429
+responses even within that limit, so its requests retry for longer than other
+stages' (as the v4 pipeline's do), and the datasets that still fail are tried
+again, one at a time and more slowly, before the error rate is checked. Crossref states each link with the article as
 subject and the dataset as object; it is turned round to the dataset's side,
 as the other sources' relations are. A relation the endpoint names that isn't
 known is left out and counted, rather than guessed. The citing works' titles,
@@ -25,6 +28,12 @@ from citations_fun.relationClasses import INVERSE, canonical
 
 DATACITATIONS_URL = "https://api.crossref.org/beta/datacitations/"
 SOURCE_ID = "crossref-datacitations"   # citation_event_source in Results/v3
+
+# Retries for the endpoint's 429s: 6, backing off up to about 90 seconds in all,
+# as the v4 pipeline does (the default is 5 in about 30 seconds).
+PATIENT_RETRIES = {"total": 6, "backoff_factor": 1.5}
+# The second try, for the datasets that still failed, goes this many times slower.
+SECOND_TRY_SLOWDOWN = 3
 
 # Crossref's relation names (article as subject, dataset as object), from the dataset's side.
 RELATIONS = {
@@ -133,15 +142,24 @@ def getCrossrefCitations(nerc_datacite_dois_df, workers=None):
 
     Raises:
         citations_fun.checkResults.ResultRefused: If more than 2% of the
-            datasets could not be fetched.
+            datasets could not be fetched, after a second try.
     """
     contact = mailto()
     dois = sorted({str(d).lower() for d in nerc_datacite_dois_df["data_doi"].dropna()})
-    limiter = RateLimiter(RATE_CROSSREF_LIST_POLITE if contact else RATE_CROSSREF_LIST)
+    rate = RATE_CROSSREF_LIST_POLITE if contact else RATE_CROSSREF_LIST
+    limiter = RateLimiter(rate)
     unknown = Counter()
     print(f"Fetching Crossref's data citations of {len(dois)} datasets")
     results = map_parallel(lambda session, doi: fetch_links(session, doi, limiter, contact, unknown), dois,
-                           workers=workers or (3 if contact else 1), progress_every=500, label="datasets")
+                           workers=workers or (3 if contact else 1), progress_every=500, label="datasets",
+                           session_options=PATIENT_RETRIES)
+    failed = [doi for doi, (_, error) in results.items() if error is not None]
+    if failed:
+        # Throttling comes in bursts: try the ones that failed again, one at a time and slower.
+        print(f"Trying the {len(failed)} datasets that failed again, one at a time")
+        slow = RateLimiter(rate / SECOND_TRY_SLOWDOWN)
+        results.update(map_parallel(lambda session, doi: fetch_links(session, doi, slow, contact, unknown), failed,
+                                    workers=1, progress_every=500, label="datasets", session_options=PATIENT_RETRIES))
     errors = [(doi, error) for doi, (_, error) in results.items() if error is not None]
     for doi, error in errors[:5]:
         print(f"{doi}: {error}")
